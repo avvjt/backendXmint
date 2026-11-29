@@ -2,6 +2,10 @@
 import mongoose from "mongoose";
 import Deposit from "../models/deposit.model.js";
 import Wallet from "../models/wallet.model.js";
+import PaymentSettings from "../models/paymentSettings.model.js";
+import { getUsdtInrRate } from "../services/exchangeRate.service.js";
+import { uploadBufferToCloudinary } from "../services/cloudinaryUpload.service.js";
+import cloudinary from "../config/cloudinary.js";
 
 const DEPOSIT_ADDRESS =
   process.env.BSC_DEPOSIT_ADDRESS ||
@@ -145,3 +149,202 @@ export const getMyDeposits = async (req, res) => {
     });
   }
 };
+
+
+// ==========================================
+// SUBMIT UPI DEPOSIT
+// ==========================================
+
+export const submitUpiDeposit = async (req, res) => {
+  let uploadedScreenshot = null;
+
+  try {
+    const userId = req.user?.id;
+    const inrAmount = Number(req.body?.inrAmount);
+    const utr = String(req.body?.utr || "")
+      .trim()
+      .toUpperCase();
+
+    // Authentication
+    if (!userId || !mongoose.isValidObjectId(userId)) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+    }
+
+    // INR amount validation
+    if (
+      !Number.isFinite(inrAmount) ||
+      inrAmount < 1000 ||
+      inrAmount > 1_000_000_000
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Minimum UPI deposit is ₹1,000.",
+      });
+    }
+
+    if (
+      Math.abs(inrAmount * 100 - Math.round(inrAmount * 100)) >
+      0.0001
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "INR amount supports up to 2 decimal places.",
+      });
+    }
+
+    // UTR validation
+    if (!/^[A-Z0-9]{6,22}$/.test(utr)) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid UPI transaction reference (UTR).",
+      });
+    }
+
+    // Screenshot validation
+    if (!req.file?.buffer) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment screenshot is required.",
+      });
+    }
+
+    // Check duplicate UTR
+    const existingDeposit = await Deposit.findOne({ utr }).lean();
+
+    if (existingDeposit) {
+      return res.status(409).json({
+        success: false,
+        message: "This UTR has already been submitted.",
+      });
+    }
+
+    // Get active UPI payment settings
+    const paymentSettings = await PaymentSettings.findOne({
+      key: "upi",
+      isActive: true,
+    }).lean();
+
+    if (!paymentSettings) {
+      return res.status(503).json({
+        success: false,
+        message: "UPI deposits are currently unavailable.",
+      });
+    }
+
+    // Find user's wallet
+    const wallet = await Wallet.findOne({ user: userId });
+
+    if (!wallet) {
+      return res.status(404).json({
+        success: false,
+        message: "User wallet not found.",
+      });
+    }
+
+    // Fetch current CoinGecko USDT/INR rate
+    const quote = await getUsdtInrRate();
+
+    const exchangeRate = Number(quote.rate);
+
+    if (!Number.isFinite(exchangeRate) || exchangeRate <= 0) {
+      throw new Error("Invalid USDT/INR exchange rate.");
+    }
+
+    // Backend calculates USDT amount.
+    // Never trust a USDT amount sent by the frontend.
+    const usdtAmount =
+      Math.round((inrAmount / exchangeRate) * 1_000_000) /
+      1_000_000;
+
+    if (!Number.isFinite(usdtAmount) || usdtAmount <= 0) {
+      throw new Error("Unable to calculate USDT deposit amount.");
+    }
+
+    // Upload screenshot to Cloudinary
+    uploadedScreenshot = await uploadBufferToCloudinary(
+      req.file.buffer
+    );
+
+    // Create pending deposit
+    const deposit = await Deposit.create({
+      user: userId,
+      wallet: wallet._id,
+
+      paymentMethod: "UPI",
+      asset: "USDT",
+      network: "UPI",
+
+      amount: usdtAmount,
+      inrAmount,
+
+      exchangeRate,
+      rateSource: quote.source,
+      rateFetchedAt: quote.fetchedAt,
+
+      utr,
+
+      paymentScreenshot: {
+        url: uploadedScreenshot.url,
+        publicId: uploadedScreenshot.publicId,
+      },
+
+      // Save the payment details used for this deposit.
+      // Later admin setting changes won't affect this record.
+      paymentDetails: {
+        upiId: paymentSettings.upiId,
+        payeeName: paymentSettings.payeeName,
+      },
+
+      status: "PENDING",
+      confirmations: 0,
+      submittedAt: new Date(),
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "UPI deposit submitted for admin verification.",
+      deposit: {
+        id: deposit._id,
+        inrAmount: deposit.inrAmount,
+        amount: deposit.amount,
+        exchangeRate: deposit.exchangeRate,
+        utr: deposit.utr,
+        status: deposit.status,
+        submittedAt: deposit.submittedAt,
+      },
+    });
+  } catch (error) {
+    // Delete the uploaded screenshot if database creation fails.
+    if (uploadedScreenshot?.publicId) {
+      try {
+        await cloudinary.uploader.destroy(
+          uploadedScreenshot.publicId,
+          { resource_type: "image" }
+        );
+      } catch (cleanupError) {
+        console.error(
+          "Cloudinary cleanup failed:",
+          cleanupError
+        );
+      }
+    }
+
+    if (error?.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "This UTR has already been submitted.",
+      });
+    }
+
+    console.error("UPI deposit submission failed:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to submit UPI deposit. Please try again.",
+    });
+  }
+};
+      
