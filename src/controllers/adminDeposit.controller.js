@@ -74,6 +74,8 @@ export const getAdminDeposits = async (req, res) => {
 };
 
 // POST /api/admin/deposits/:id/approve
+
+
 export const approveManualDeposit = async (req, res) => {
   const session = await mongoose.startSession();
   let transactionStarted = false;
@@ -89,7 +91,7 @@ export const approveManualDeposit = async (req, res) => {
       });
     }
 
-    // Load the pending request before contacting the blockchain.
+    // Load deposit
     const deposit = await Deposit.findById(id).lean();
 
     if (!deposit) {
@@ -113,48 +115,132 @@ export const approveManualDeposit = async (req, res) => {
       });
     }
 
-    if (
-      deposit.asset !== "USDT" ||
-      deposit.network !== "BEP20"
-    ) {
+    if (deposit.asset !== "USDT") {
       return res.status(400).json({
         success: false,
-        message: "Unsupported deposit asset or network.",
+        message: "Unsupported deposit asset.",
       });
     }
 
-    // Never trust a previous verification result or the submitted amount.
-    const verification = await verifyBscUsdtDeposit({
-      txHash: deposit.txHash,
-      amount: deposit.amount,
-    });
+    // ==========================================
+    // PAYMENT VERIFICATION
+    // ==========================================
 
-    if (!verification.valid) {
-      return res.status(422).json({
-        success: false,
-        pending: Boolean(verification.pending),
-        message: verification.reason || "On-chain verification failed.",
-        confirmations: verification.confirmations ?? 0,
-        requiredConfirmations: verification.requiredConfirmations ?? 12,
-      });
-    }
+    let verification = null;
 
-    // Protect against any unexpected mismatch in stored deposit metadata.
     if (
-      String(deposit.depositAddress).toLowerCase() !==
-        verification.depositAddress ||
-      Number(deposit.amount) !== Number(verification.verifiedAmount)
+      deposit.network === "BEP20" &&
+      deposit.paymentMethod === "BEP20"
     ) {
-      return res.status(422).json({
+      // Existing BSC blockchain verification
+      verification = await verifyBscUsdtDeposit({
+        txHash: deposit.txHash,
+        amount: deposit.amount,
+      });
+
+      if (!verification.valid) {
+        return res.status(422).json({
+          success: false,
+          pending: Boolean(verification.pending),
+          message:
+            verification.reason ||
+            "On-chain verification failed.",
+          confirmations: verification.confirmations ?? 0,
+          requiredConfirmations:
+            verification.requiredConfirmations ?? 12,
+        });
+      }
+
+      // Verify recipient and amount
+      if (
+        String(deposit.depositAddress).toLowerCase() !==
+          verification.depositAddress ||
+        Number(deposit.amount) !==
+          Number(verification.verifiedAmount)
+      ) {
+        return res.status(422).json({
+          success: false,
+          message:
+            "Stored deposit details do not match verified transaction details.",
+        });
+      }
+    } else if (
+      deposit.network === "UPI" &&
+      deposit.paymentMethod === "UPI"
+    ) {
+      // ==========================================
+      // UPI MANUAL VERIFICATION
+      // ==========================================
+
+      // Admin must inspect the actual payment in the
+      // receiving UPI/bank account before approving.
+
+      if (
+        !deposit.utr ||
+        !deposit.paymentScreenshot?.url ||
+        !deposit.paymentDetails?.upiId
+      ) {
+        return res.status(422).json({
+          success: false,
+          message:
+            "UPI deposit is missing payment verification details.",
+        });
+      }
+
+      if (
+        !Number.isFinite(Number(deposit.inrAmount)) ||
+        Number(deposit.inrAmount) < 1000 ||
+        !Number.isFinite(Number(deposit.exchangeRate)) ||
+        Number(deposit.exchangeRate) <= 0
+      ) {
+        return res.status(422).json({
+          success: false,
+          message: "Invalid UPI deposit conversion details.",
+        });
+      }
+
+      // No blockchain verification for UPI.
+      // Admin manually verifies the payment before approval.
+    } else {
+      return res.status(400).json({
         success: false,
-        message: "Stored deposit details do not match verified transaction details.",
+        message: "Unsupported deposit method or network.",
       });
     }
+
+    // ==========================================
+    // START FINANCIAL DATABASE TRANSACTION
+    // ==========================================
 
     session.startTransaction();
     transactionStarted = true;
 
-    // Atomically claim the request. Only one approval can succeed.
+    const now = new Date();
+
+    const approvalFields = {
+      status: "CONFIRMED",
+      confirmedAt: now,
+      creditedAt: now,
+      reviewedAt: now,
+      reviewedBy: req.user.id,
+    };
+
+    // Blockchain metadata is only saved for BEP20.
+    if (verification) {
+      approvalFields.confirmations = verification.confirmations;
+      approvalFields.verifiedAmount = verification.verifiedAmount;
+
+      approvalFields.verificationData = {
+        blockNumber: verification.blockNumber,
+        tokenContract: verification.tokenContract,
+        fromAddress:
+          verification.transfers?.[0]?.from || null,
+        verifiedAt: verification.verifiedAt || now,
+      };
+    }
+
+    // Atomically claim deposit.
+    // Prevents simultaneous duplicate approvals.
     const claimedDeposit = await Deposit.findOneAndUpdate(
       {
         _id: deposit._id,
@@ -162,28 +248,21 @@ export const approveManualDeposit = async (req, res) => {
         creditedAt: null,
       },
       {
-        $set: {
-          status: "CONFIRMED",
-          confirmations: verification.confirmations,
-          confirmedAt: new Date(),
-          creditedAt: new Date(),
-          reviewedAt: new Date(),
-          reviewedBy: req.user.id,
-          verifiedAmount: verification.verifiedAmount,
-          verificationData: {
-            blockNumber: verification.blockNumber,
-            tokenContract: verification.tokenContract,
-            fromAddress: verification.transfers?.[0]?.from || null,
-            verifiedAt: verification.verifiedAt || new Date(),
-          },
-        },
+        $set: approvalFields,
       },
-      { new: true, session }
+      {
+        new: true,
+        session,
+      }
     );
 
     if (!claimedDeposit) {
       throw new Error("DEPOSIT_ALREADY_REVIEWED");
     }
+
+    // ==========================================
+    // WALLET CREDIT
+    // ==========================================
 
     const wallet = await Wallet.findOne({
       _id: claimedDeposit.wallet,
@@ -194,10 +273,13 @@ export const approveManualDeposit = async (req, res) => {
       throw new Error("DEPOSIT_WALLET_NOT_FOUND");
     }
 
-    // Credit the balance inside the same transaction as the deposit update.
     const walletUpdate = await Wallet.updateOne(
       { _id: wallet._id },
-      { $inc: { availableBalance: claimedDeposit.amount } },
+      {
+        $inc: {
+          availableBalance: claimedDeposit.amount,
+        },
+      },
       { session }
     );
 
@@ -205,13 +287,18 @@ export const approveManualDeposit = async (req, res) => {
       throw new Error("WALLET_CREDIT_FAILED");
     }
 
-    const updatedWallet = await Wallet.findById(wallet._id).session(session);
+    const updatedWallet = await Wallet.findById(
+      wallet._id
+    ).session(session);
 
     if (!updatedWallet) {
       throw new Error("DEPOSIT_WALLET_NOT_FOUND");
     }
 
-    // Preserve the existing package-selection behavior.
+    // ==========================================
+    // PACKAGE UPDATE
+    // ==========================================
+
     const packageInfo = getPackageByBalance(
       updatedWallet.availableBalance
     );
@@ -222,18 +309,23 @@ export const approveManualDeposit = async (req, res) => {
       }).session(session);
 
       if (!userPackage) {
-        userPackage = new UserPackage({ user: claimedDeposit.user });
+        userPackage = new UserPackage({
+          user: claimedDeposit.user,
+        });
       }
 
       const previousPackageKey = userPackage.packageKey;
-      const previousBaseAmount = Number(userPackage.baseAmount || 0);
+      const previousBaseAmount = Number(
+        userPackage.baseAmount || 0
+      );
 
       if (
         previousBaseAmount <= 0 ||
         !previousPackageKey ||
         packageInfo.key !== previousPackageKey
       ) {
-        userPackage.baseAmount = updatedWallet.availableBalance;
+        userPackage.baseAmount =
+          updatedWallet.availableBalance;
       }
 
       userPackage.packageKey = packageInfo.key;
@@ -244,7 +336,10 @@ export const approveManualDeposit = async (req, res) => {
       await userPackage.save({ session });
     }
 
-    // Create the ledger record in the same database transaction.
+    // ==========================================
+    // TRANSACTION LEDGER
+    // ==========================================
+
     await Transaction.create(
       [
         {
@@ -252,18 +347,29 @@ export const approveManualDeposit = async (req, res) => {
           wallet: wallet._id,
           type: "DEPOSIT",
           asset: "USDT",
-          network: "BEP20",
+
+          // BEP20 or UPI depending on deposit method.
+          network: claimedDeposit.network,
+
           amount: claimedDeposit.amount,
           status: "COMPLETED",
           referenceId: claimedDeposit._id,
-          txHash: claimedDeposit.txHash,
-          description: "Admin-approved BSC Mainnet USDT deposit",
+
+          txHash: claimedDeposit.txHash || null,
+
+          description:
+            claimedDeposit.network === "UPI"
+              ? `Admin-approved UPI deposit of INR ${claimedDeposit.inrAmount} at rate ${claimedDeposit.exchangeRate}`
+              : "Admin-approved BSC Mainnet USDT deposit",
         },
       ],
       { session }
     );
 
-    // Preserve the existing referral and team-level processing.
+    // ==========================================
+    // REFERRAL BONUS
+    // ==========================================
+
     await processReferralBonus({
       referredUserId: claimedDeposit.user,
       depositId: claimedDeposit._id,
@@ -271,20 +377,35 @@ export const approveManualDeposit = async (req, res) => {
       session,
     });
 
-    await syncTeamLevel(claimedDeposit.user, session);
+    // ==========================================
+    // TEAM LEVEL SYNCHRONIZATION
+    // ==========================================
+
+    await syncTeamLevel(
+      claimedDeposit.user,
+      session
+    );
+
+    // ==========================================
+    // COMMIT
+    // ==========================================
 
     await session.commitTransaction();
     transactionStarted = false;
 
     userIdToActivate = claimedDeposit.user;
 
-    // Activation happens after the financial transaction commits.
+    // ==========================================
+    // ACCOUNT ACTIVATION
+    // ==========================================
+
     let activation = null;
 
     try {
-      activation = await activateUserFromDeposit(userIdToActivate);
+      activation = await activateUserFromDeposit(
+        userIdToActivate
+      );
     } catch (activationError) {
-      // The deposit is already committed; do not report the credit as rolled back.
       console.error(
         "Deposit credited, but account activation failed:",
         activationError
@@ -293,11 +414,18 @@ export const approveManualDeposit = async (req, res) => {
 
     return res.json({
       success: true,
-      message: "Deposit verified and credited successfully.",
+      message:
+        claimedDeposit.network === "UPI"
+          ? "UPI deposit manually verified and credited successfully."
+          : "Deposit verified and credited successfully.",
+
       depositId: String(claimedDeposit._id),
       amount: claimedDeposit.amount,
-      txHash: claimedDeposit.txHash,
-      confirmations: verification.confirmations,
+      network: claimedDeposit.network,
+      txHash: claimedDeposit.txHash || null,
+      utr: claimedDeposit.utr || null,
+      confirmations:
+        verification?.confirmations ?? 0,
       activation,
     });
   } catch (error) {
@@ -305,7 +433,10 @@ export const approveManualDeposit = async (req, res) => {
       try {
         await session.abortTransaction();
       } catch (abortError) {
-        console.error("Deposit transaction abort failed:", abortError);
+        console.error(
+          "Deposit transaction abort failed:",
+          abortError
+        );
       }
     }
 
@@ -322,16 +453,22 @@ export const approveManualDeposit = async (req, res) => {
       });
     }
 
-    console.error("Admin deposit approval failed:", error);
+    console.error(
+      "Admin deposit approval failed:",
+      error
+    );
 
     return res.status(500).json({
       success: false,
-      message: "Deposit approval failed. No successful credit was confirmed.",
+      message:
+        "Deposit approval failed. No successful credit was confirmed.",
     });
   } finally {
     await session.endSession();
   }
 };
+    
+  
 
 // POST /api/admin/deposits/:id/reject
 export const rejectManualDeposit = async (req, res) => {
