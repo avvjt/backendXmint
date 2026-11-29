@@ -31,11 +31,11 @@ const transactionSchema = new mongoose.Schema(
     },
 
     network: {
-      type: String,
-      enum: ["BEP20"],
-      default: "BEP20",
-      required: true,
-    },
+  type: String,
+  enum: ["BEP20", "UPI"],
+  default: "BEP20",
+  required: true,
+},
 
     amount: {
       type: Number,
