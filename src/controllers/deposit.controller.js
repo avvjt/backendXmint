@@ -151,6 +151,43 @@ export const getMyDeposits = async (req, res) => {
 };
 
 
+export const getUpiDepositInfo = async (req, res) => {
+  try {
+    const settings = await PaymentSettings.findOne({
+      key: "upi",
+      isActive: true,
+    }).lean();
+
+    if (!settings) {
+      return res.status(503).json({
+        success: false,
+        message: "UPI deposits are currently unavailable.",
+      });
+    }
+
+    const quote = await getUsdtInrRate();
+
+    return res.json({
+      success: true,
+      settings: {
+        upiId: settings.upiId,
+        payeeName: settings.payeeName,
+      },
+      exchangeRate: quote.rate,
+      currency: quote.currency,
+      rateSource: quote.source,
+      fetchedAt: quote.fetchedAt,
+    });
+  } catch (error) {
+    console.error("UPI deposit info error:", error);
+
+    return res.status(503).json({
+      success: false,
+      message: "Unable to load UPI payment information.",
+    });
+  }
+};
+
 // ==========================================
 // SUBMIT UPI DEPOSIT
 // ==========================================
