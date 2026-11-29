@@ -7,6 +7,7 @@ import {
   submitManualDeposit,
   getMyDeposits,
   submitUpiDeposit,
+  getUpiDepositInfo,
 } from "../controllers/deposit.controller.js";
 
 const router = express.Router();
@@ -24,6 +25,8 @@ router.get(
   protect,
   getMyDeposits
 );
+
+router.get("/deposits/upi-info", protect, getUpiDepositInfo);
 
 // New UPI deposit
 router.post(
