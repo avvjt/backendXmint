@@ -6,6 +6,7 @@ import PaymentSettings from "../models/paymentSettings.model.js";
 import { getUsdtInrRate } from "../services/exchangeRate.service.js";
 import { uploadBufferToCloudinary } from "../services/cloudinaryUpload.service.js";
 import cloudinary from "../config/cloudinary.js";
+import { createUpiQuoteToken } from "../services/upiQuote.service.js";
 
 const DEPOSIT_ADDRESS =
   process.env.BSC_DEPOSIT_ADDRESS ||
@@ -167,17 +168,23 @@ export const getUpiDepositInfo = async (req, res) => {
 
     const quote = await getUsdtInrRate();
 
+    const quoteToken = createUpiQuoteToken(
+  quote.rate,
+  quote.fetchedAt
+);
+
     return res.json({
-      success: true,
-      settings: {
-        upiId: settings.upiId,
-        payeeName: settings.payeeName,
-      },
-      exchangeRate: quote.rate,
-      currency: quote.currency,
-      rateSource: quote.source,
-      fetchedAt: quote.fetchedAt,
-    });
+  success: true,
+  settings: {
+    upiId: settings.upiId,
+    payeeName: settings.payeeName,
+  },
+  exchangeRate: quote.rate,
+  currency: quote.currency,
+  rateSource: quote.source,
+  fetchedAt: quote.fetchedAt,
+  quoteToken,
+});
   } catch (error) {
     console.error("UPI deposit info error:", error);
 
