@@ -7,6 +7,7 @@ import { getUsdtInrRate } from "../services/exchangeRate.service.js";
 import { uploadBufferToCloudinary } from "../services/cloudinaryUpload.service.js";
 import cloudinary from "../config/cloudinary.js";
 import { createUpiQuoteToken } from "../services/upiQuote.service.js";
+import { verifyUpiQuoteToken } from "../services/upiQuote.service.js";
 
 const DEPOSIT_ADDRESS =
   process.env.BSC_DEPOSIT_ADDRESS ||
@@ -288,24 +289,39 @@ export const submitUpiDeposit = async (req, res) => {
       });
     }
 
-    // Fetch current CoinGecko USDT/INR rate
-    const quote = await getUsdtInrRate();
 
-    const exchangeRate = Number(quote.rate);
+// Verify the signed exchange-rate quote from backend
+const { quoteToken } = req.body;
 
-    if (!Number.isFinite(exchangeRate) || exchangeRate <= 0) {
-      throw new Error("Invalid USDT/INR exchange rate.");
-    }
+if (!quoteToken) {
+  return res.status(400).json({
+    success: false,
+    message: "Exchange-rate quote is missing. Please refresh.",
+  });
+}
 
-    // Backend calculates USDT amount.
-    // Never trust a USDT amount sent by the frontend.
-    const usdtAmount =
-      Math.round((inrAmount / exchangeRate) * 1_000_000) /
-      1_000_000;
+let verifiedQuote;
 
-    if (!Number.isFinite(usdtAmount) || usdtAmount <= 0) {
-      throw new Error("Unable to calculate USDT deposit amount.");
-    }
+try {
+  verifiedQuote = verifyUpiQuoteToken(quoteToken);
+} catch (error) {
+  return res.status(400).json({
+    success: false,
+    message: error.message,
+  });
+}
+
+const exchangeRate = verifiedQuote.rate;
+
+// Backend calculates USDT amount.
+// Never trust a USDT amount sent by the frontend.
+const usdtAmount =
+  Math.round((inrAmount / exchangeRate) * 1_000_000) /
+  1_000_000;
+
+if (!Number.isFinite(usdtAmount) || usdtAmount <= 0) {
+  throw new Error("Unable to calculate USDT deposit amount.");
+}
 
     // Upload screenshot to Cloudinary
     uploadedScreenshot = await uploadBufferToCloudinary(
