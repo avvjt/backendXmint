@@ -341,8 +341,8 @@ if (!Number.isFinite(usdtAmount) || usdtAmount <= 0) {
       inrAmount,
 
       exchangeRate,
-      rateSource: quote.source,
-      rateFetchedAt: quote.fetchedAt,
+rateSource: "CoinGecko",
+rateFetchedAt: new Date(verifiedQuote.fetchedAt),
 
       utr,
 
