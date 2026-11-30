@@ -76,14 +76,22 @@ export const verifyUpiQuoteToken = (token) => {
     throw new Error("Invalid exchange-rate quote.");
   }
 
-  if (
-    !Number.isFinite(payload.rate) ||
-    payload.rate <= 0 ||
-    !Number.isFinite(payload.expiresAt) ||
-    payload.expiresAt < Date.now()
-  ) {
-    throw new Error("Exchange-rate quote expired. Please refresh.");
-  }
+  const now = Date.now();
+
+if (
+  !Number.isFinite(payload.rate) ||
+  payload.rate <= 0 ||
+  !Number.isFinite(payload.fetchedAt) ||
+  payload.fetchedAt <= 0 ||
+  payload.fetchedAt > now + 30_000 ||
+  !Number.isFinite(payload.expiresAt) ||
+  payload.expiresAt <= now ||
+  payload.expiresAt <= payload.fetchedAt
+) {
+  throw new Error(
+    "Invalid or expired exchange-rate quote. Please refresh."
+  );
+}
 
   return payload;
 };
