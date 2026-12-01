@@ -46,7 +46,7 @@ export const getAdminDeposits = async (req, res) => {
 
     const [deposits, total] = await Promise.all([
       Deposit.find(filter)
-        .populate("user", "name email")
+        .populate("user", "fullName username email")
         .sort({ submittedAt: -1, _id: -1 })
         .skip((page - 1) * limit)
         .limit(limit)
