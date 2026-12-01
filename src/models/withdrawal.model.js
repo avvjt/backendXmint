@@ -24,7 +24,7 @@ const withdrawalSchema = new mongoose.Schema(
 
     network: {
       type: String,
-      enum: ["BEP20"],
+      enum: ["BEP20", "UPI"],
       default: "BEP20",
       required: true,
     },
@@ -36,11 +36,41 @@ const withdrawalSchema = new mongoose.Schema(
     },
 
     destinationAddress: {
-      type: String,
-      required: true,
-      trim: true,
-    },
+  type: String,
+  required: function () {
+    return this.network === "BEP20";
+  },
+  trim: true,
+},
 
+destinationUpiId: {
+  type: String,
+  required: function () {
+    return this.network === "UPI";
+  },
+  trim: true,
+},
+
+inrAmount: {
+  type: Number,
+  default: null,
+  min: 1000,
+},
+
+exchangeRate: {
+  type: Number,
+  default: null,
+},
+
+rateSource: {
+  type: String,
+  default: null,
+},
+
+rateFetchedAt: {
+  type: Date,
+  default: null,
+},
     status: {
       type: String,
       enum: [
