@@ -5,6 +5,7 @@ import Wallet from "../models/wallet.model.js";
 import Withdrawal from "../models/withdrawal.model.js";
 import Transaction from "../models/transaction.model.js";
 import UserPackage from "../models/userPackage.model.js";
+import { getUsdtInrRate } from "../services/exchangeRate.service.js";
 
 import {
   getPackageByBalance,
@@ -14,51 +15,91 @@ import {
 // CREATE WITHDRAWAL
 // =====================================================
 
+
 const createWithdrawal = async (req, res) => {
   const session = await mongoose.startSession();
 
   try {
-    const { amount, destinationAddress } = req.body;
+    const {
+      amount,
+      destinationAddress,
+      network = "BEP20",
+      inrAmount,
+      destinationUpiId,
+    } = req.body;
 
-    // -----------------------------
-    // 1. Basic validation
-    // -----------------------------
-
-    if (!amount || !destinationAddress) {
+    if (!["BEP20", "UPI"].includes(network)) {
       return res.status(400).json({
-        message: "Amount and destination address are required",
+        message: "Invalid withdrawal method",
       });
     }
 
-    const withdrawalAmount = Number(amount);
+    let withdrawalAmount;
+    let exchangeRate = null;
+    let rateFetchedAt = null;
+    let rateSource = null;
+    let trimmedAddress = null;
+    let trimmedUpiId = null;
+    let payoutInrAmount = null;
 
-    if (
-      !Number.isFinite(withdrawalAmount) ||
-      withdrawalAmount <= 0
-    ) {
-      return res.status(400).json({
-        message: "Invalid withdrawal amount",
-      });
+    if (network === "BEP20") {
+      withdrawalAmount = Number(amount);
+
+      if (!Number.isFinite(withdrawalAmount) || withdrawalAmount <= 0) {
+        return res.status(400).json({
+          message: "Invalid withdrawal amount",
+        });
+      }
+
+      trimmedAddress = String(destinationAddress || "").trim();
+
+      if (!/^0x[a-fA-F0-9]{40}$/.test(trimmedAddress)) {
+        return res.status(400).json({
+          message: "Invalid BEP20 wallet address",
+        });
+      }
+
+      if (withdrawalAmount < 10) {
+        return res.status(400).json({
+          message: "Minimum withdrawal is 10 USDT",
+        });
+      }
     }
 
-    // -----------------------------
-    // 2. BEP20 / EVM address validation
-    // -----------------------------
+    if (network === "UPI") {
+      payoutInrAmount = Number(inrAmount);
+      trimmedUpiId = String(destinationUpiId || "").trim();
 
-    const trimmedAddress = destinationAddress.trim();
+      if (
+        !Number.isFinite(payoutInrAmount) ||
+        payoutInrAmount < 1000 ||
+        Math.round(payoutInrAmount * 100) !== payoutInrAmount * 100
+      ) {
+        return res.status(400).json({
+          message: "Minimum UPI withdrawal is ₹1,000",
+        });
+      }
 
-    const isValidAddress =
-      /^0x[a-fA-F0-9]{40}$/.test(trimmedAddress);
+      if (!/^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9.-]{2,64}$/.test(trimmedUpiId)) {
+        return res.status(400).json({
+          message: "Enter a valid UPI ID",
+        });
+      }
 
-    if (!isValidAddress) {
-      return res.status(400).json({
-        message: "Invalid BEP20 wallet address",
-      });
+      const quote = await getUsdtInrRate();
+
+      exchangeRate = Number(quote.rate);
+      rateFetchedAt = quote.fetchedAt;
+      rateSource = quote.source || "CoinGecko";
+
+      if (!Number.isFinite(exchangeRate) || exchangeRate <= 0) {
+        throw new Error("Invalid USDT/INR exchange rate");
+      }
+
+      withdrawalAmount =
+        Math.round((payoutInrAmount / exchangeRate) * 1000000) /
+        1000000;
     }
-
-    // -----------------------------
-    // 3. Find user
-    // -----------------------------
 
     const user = await User.findById(req.user.id);
 
@@ -68,20 +109,13 @@ const createWithdrawal = async (req, res) => {
       });
     }
 
-    // -----------------------------
-    // 4. Account activation check
-    // -----------------------------
-
     if (user.accountStatus !== "ACTIVE") {
       return res.status(403).json({
         message: "Account must be active before withdrawing",
       });
     }
 
-    // -----------------------------
-    // 5. Find wallet
-    // -----------------------------
-
+    // Both withdrawal methods use the user's USDT wallet.
     const wallet = await Wallet.findOne({
       user: user._id,
       asset: "USDT",
@@ -94,120 +128,70 @@ const createWithdrawal = async (req, res) => {
       });
     }
 
-    // -----------------------------
-    // 6. Minimum withdrawal
-    // -----------------------------
-
-    const minimumWithdrawal = 10;
-
-    if (withdrawalAmount < minimumWithdrawal) {
-      return res.status(400).json({
-        message: `Minimum withdrawal is ${minimumWithdrawal} USDT`,
-      });
-    }
-
-    // -----------------------------
-    // 7. Balance check
-    // -----------------------------
-
-    if (withdrawalAmount > wallet.availableBalance) {
-      return res.status(400).json({
-        message: "Insufficient available balance",
-      });
-    }
-
-    // -----------------------------
-    // 8. Atomic accounting operation
-    // -----------------------------
-
     let withdrawal;
     let transaction;
 
     await session.withTransaction(async () => {
-      // Re-fetch wallet inside transaction
-      const lockedWallet = await Wallet.findOne({
-        _id: wallet._id,
-      }).session(session);
+      const lockedWallet = await Wallet.findById(wallet._id).session(session);
 
       if (!lockedWallet) {
         throw new Error("WALLET_NOT_FOUND");
       }
 
-      // Re-check balance inside transaction
-      if (
-        withdrawalAmount >
-        lockedWallet.availableBalance
-      ) {
+      if (withdrawalAmount > lockedWallet.availableBalance) {
         throw new Error("INSUFFICIENT_BALANCE");
       }
 
-      // Available → Locked
-      lockedWallet.availableBalance -=
-        withdrawalAmount;
-
-      lockedWallet.lockedBalance +=
-        withdrawalAmount;
+      // Move USDT from available to locked.
+      lockedWallet.availableBalance -= withdrawalAmount;
+      lockedWallet.lockedBalance += withdrawalAmount;
 
       await lockedWallet.save({ session });
 
-      // ==============================================
-      // UPDATE USER PACKAGE AFTER WITHDRAWAL
-      // ==============================================
+      const packageInfo = getPackageByBalance(
+        lockedWallet.availableBalance
+      );
 
-      const packageInfo =
-        getPackageByBalance(
-          lockedWallet.availableBalance
-        );
-
-      let userPackage =
-        await UserPackage.findOne({
-          user: user._id,
-        }).session(session);
+      const userPackage = await UserPackage.findOne({
+        user: user._id,
+      }).session(session);
 
       if (userPackage) {
         if (packageInfo) {
-          // Balance still qualifies for a package.
-          userPackage.packageKey =
-            packageInfo.key;
-
-          userPackage.packageName =
-            packageInfo.name;
-
-          userPackage.dailyRate =
-            packageInfo.dailyRate;
-
+          userPackage.packageKey = packageInfo.key;
+          userPackage.packageName = packageInfo.name;
+          userPackage.dailyRate = packageInfo.dailyRate;
           userPackage.isActive = true;
         } else {
-          // Balance is below the minimum
-          // package requirement.
           userPackage.isActive = false;
         }
 
         await userPackage.save({ session });
       }
 
-      // ==============================================
-      // CREATE WITHDRAWAL
-      // ==============================================
+      const withdrawalData = {
+        user: user._id,
+        wallet: lockedWallet._id,
+        asset: "USDT",
+        network,
+        amount: withdrawalAmount,
+        status: "PENDING",
+      };
+
+      if (network === "BEP20") {
+        withdrawalData.destinationAddress = trimmedAddress;
+      } else {
+        withdrawalData.destinationUpiId = trimmedUpiId;
+        withdrawalData.inrAmount = payoutInrAmount;
+        withdrawalData.exchangeRate = exchangeRate;
+        withdrawalData.rateSource = rateSource;
+        withdrawalData.rateFetchedAt = new Date(rateFetchedAt);
+      }
 
       [withdrawal] = await Withdrawal.create(
-        [
-          {
-            user: user._id,
-            wallet: lockedWallet._id,
-            asset: "USDT",
-            network: "BEP20",
-            amount: withdrawalAmount,
-            destinationAddress: trimmedAddress,
-            status: "PENDING",
-          },
-        ],
+        [withdrawalData],
         { session }
       );
-
-      // ==============================================
-      // CREATE TRANSACTION HISTORY
-      // ==============================================
 
       [transaction] = await Transaction.create(
         [
@@ -216,11 +200,14 @@ const createWithdrawal = async (req, res) => {
             wallet: lockedWallet._id,
             type: "WITHDRAWAL",
             asset: "USDT",
-            network: "BEP20",
+            network,
             amount: withdrawalAmount,
             status: "PENDING",
             referenceId: withdrawal._id,
-            description: "USDT withdrawal",
+            description:
+              network === "UPI"
+                ? `INR ₹${payoutInrAmount} UPI withdrawal`
+                : "USDT withdrawal",
           },
         ],
         { session }
@@ -235,8 +222,10 @@ const createWithdrawal = async (req, res) => {
         amount: withdrawal.amount,
         asset: withdrawal.asset,
         network: withdrawal.network,
-        destinationAddress:
-          withdrawal.destinationAddress,
+        inrAmount: withdrawal.inrAmount,
+        exchangeRate: withdrawal.exchangeRate,
+        destinationAddress: withdrawal.destinationAddress,
+        destinationUpiId: withdrawal.destinationUpiId,
         status: withdrawal.status,
       },
       transaction: {
@@ -247,10 +236,7 @@ const createWithdrawal = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error(
-      "Create withdrawal error:",
-      error
-    );
+    console.error("Create withdrawal error:", error);
 
     if (error.message === "INSUFFICIENT_BALANCE") {
       return res.status(400).json({
@@ -271,6 +257,9 @@ const createWithdrawal = async (req, res) => {
     await session.endSession();
   }
 };
+
+
+     
 
 // =====================================================
 // UPDATE WITHDRAWAL STATUS
