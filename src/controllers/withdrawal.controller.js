@@ -504,9 +504,9 @@ const updateWithdrawalStatus = async (req, res) => {
           );
 
         const userPackage =
-          await UserPackage.findOne({
-            user: user._id,
-          }).session(session);
+  await UserPackage.findOne({
+    user: withdrawal.user,
+  }).session(session);
 
         if (userPackage) {
           if (packageInfo) {
